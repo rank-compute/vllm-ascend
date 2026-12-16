@@ -419,6 +419,83 @@ class TestPCPPoolWorker(unittest.TestCase):
                 worker.dcp_rank = dcp_size - 1
                 self.assertEqual(worker._is_layerwise_save_owner(0), expected)
 
+    def test_mooncake_bulk_paired_cp_scope(self):
+        for overrides in (
+            {"kv_role": "kv_consumer"},
+            {"use_layerwise": True},
+            {"dcp_size": 1},
+            {"dcp_size": 4},
+            {"pcp_size": 1},
+            {"use_mla": False},
+            {"pp_size": 2},
+        ):
+            with self.subTest(overrides=overrides):
+                args = dict(tp_size=2, pcp_size=2, dcp_size=2, use_mla=True, extra_config={"backend": "mooncake"})
+                worker = make_worker(self, pp_partition=[2] * overrides.get("pp_size", 1), **(args | overrides))
+                self.assertFalse(worker._paired_cp)
+                self.doCleanups()
+
+    def test_mooncake_paired_cp_tp_shards(self):
+        groups = [
+            KVCacheGroupSpec(
+                ["model.layers.0.attn"],
+                FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=4, dtype=torch.bfloat16),
+            ),
+            KVCacheGroupSpec(
+                ["model.layers.1.attn"],
+                MambaSpec(block_size=32, shapes=((8,),), dtypes=(torch.float32,), mamba_cache_mode="align"),
+            ),
+        ]
+        for role in ("kv_producer", "kv_both"):
+            with self.subTest(role=role):
+                saved = set()
+                hashes = [b"a", b"b"]
+                for cp, tp in product(range(2), repeat=2):
+                    worker = make_worker(
+                        self,
+                        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+                        kv_role=role,
+                        use_mla=True,
+                        tp_size=2,
+                        tp_rank=tp,
+                        pcp_size=2,
+                        pcp_rank=cp,
+                        dcp_size=2,
+                        dcp_rank=cp,
+                        pp_partition=[2],
+                        extra_config={"backend": "mooncake"},
+                    )
+                    self.assertEqual(worker.group_required_reports, (2, 4))
+                    worker.m_store = MagicMock()
+                    worker.m_store.exists.side_effect = lambda keys, saved=saved: [int(k in saved) for k in keys]
+                    worker.m_store.put.side_effect = lambda keys, *_: [True] * len(keys)
+                    worker.token_database.set_group_buffers({0: [1000], 1: [2000]}, {0: [64], 1: [32]})
+                    with patch.object(KVCacheStoreSendingThread, "start", lambda th: th.ready_event.set()):
+                        worker._start_kv_transfer_threads()
+                    req = ReqMeta(
+                        "save",
+                        token_len_chunk=64,
+                        kv_cache_group_ids=[0, 1],
+                        block_ids_by_group=[[1, 2], [1, 2]],
+                        block_hashes=hashes,
+                        can_save=True,
+                        is_last_chunk=True,
+                    )
+                    self.assertTrue(worker.kv_send_thread._handle_stored_request(req))
+                    keys = [key for call in worker.m_store.put.call_args_list for key in call.args[0]]
+                    # Each TP replica writes one MLA block and both of its own state shards.
+                    self.assertEqual(len(keys), 3)
+                    self.assertTrue(saved.isdisjoint(keys))
+                    saved.update(keys)
+                self.assertEqual(len(saved), 12)
+                self.assertEqual(worker.lookup_scheduler(64, hashes, [0, 1]).hit_length, 64)
+                for group in (0, 1):
+                    key = next(k for k in saved if f"@group:{group}@" in k and k.endswith(hashes[-1].hex()))
+                    saved.remove(key)
+                    self.assertLess(worker.lookup_scheduler(64, hashes, [0, 1]).hit_length, 64)
+                    saved.add(key)
+                self.doCleanups()
+
     def test_non_align_sharded_mamba_save_ownership_respects_write_role(self):
         spec = MambaSpec(block_size=16, shapes=((8,),), dtypes=(torch.float32,), mamba_cache_mode="all")
         plan = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["model.layers.0.attn"], spec)])

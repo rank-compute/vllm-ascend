@@ -430,6 +430,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         sharded_mamba_group_ids: set[int] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
         num_hash_lookahead_tokens: int = 0,
+        paired_cp: bool = False,
     ):
         super().__init__(
             m_store,
@@ -444,6 +445,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         self.pcp_rank = pcp_rank
         self.pcp_size = pcp_size
         self.put_step = put_step
+        self.paired_cp = paired_cp
         self.kv_role = kv_role
         # Request ids can be reused after preemption, so track each queued
         # store generation independently.
@@ -846,14 +848,11 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             self.update_kv_event(stored_events)
 
     def _tp_replicas(self, group_id: int) -> int:
-        """Number of TP replicas used to distribute this group's block writes.
-
-        ``put_step`` splits blocks across KV-head replicas. DCP and align-state
-        Mamba groups keep every TP rank on the same blocks. KVPP forces
-        ``put_step`` to 1, so each worker keeps the same logical blocks.
+        """Paired DCP shards along PCP, leaving TP replicas free to split writes.
+        State shards and DCP over TP still require every TP rank for each block.
         """
         align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
-        if self.dcp_size > 1 or align_state_group:
+        if (self.dcp_size > 1 and not self.paired_cp) or align_state_group:
             return 1
         return self.put_step
 
