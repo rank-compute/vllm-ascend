@@ -1596,3 +1596,11 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** File: patch_router_load.py **
+# Installed only by the explicitly enabled ascend_router_load general plugin.
+# Scheduler.make_stats / reset_prefix_cache and EngineCoreProc idle transitions
+# supply token load missing from native counters. AsyncLLM.from_vllm_config
+# receives the logger through stat_loggers before its typed IPC decoder starts.
+# This downstream Router contract has no upstream PR. Remove these adapters
+# when vLLM exposes scheduler snapshots and opt-in stat logger registration.

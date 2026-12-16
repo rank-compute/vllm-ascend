@@ -75,6 +75,16 @@ def register():
     return "vllm_ascend.platform.NPUPlatform"
 
 
+def register_router_load():
+    # Unlike HTTP endpoints, general plugins also run with an unset allowlist.
+    from vllm import envs
+
+    if "ascend_router_load" in (envs.VLLM_PLUGINS or ()):
+        from vllm_ascend.patch.patch_router_load import install_router_load
+
+        install_router_load()
+
+
 def register_connector():
     _ensure_global_patch()
 
