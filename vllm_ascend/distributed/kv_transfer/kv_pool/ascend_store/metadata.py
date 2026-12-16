@@ -1254,6 +1254,7 @@ class ReqMeta:
         save_partial_block: bool = False,
         hash_block_size: int | None = None,
         enable_partial_hash_hits: bool = False,
+        allow_sync_load_save: bool = False,
     ) -> ReqMeta | None:
         """Create the request metadata from a request tracker."""
         if block_hashes is None:
@@ -1315,12 +1316,20 @@ class ReqMeta:
             and not should_save_partial_block
             and not publish_partial_tail
         )
-        # A ReqMeta must never carry both a save AND a load.
-        # The save would also be wasted work — the bytes are being looked up
-        # in the store right now. Later cached_reqs steps save new tokens
-        # normally.
         if load_spec is not None and load_spec.can_load and not save_partial_block:
-            skip_save = True
+            # Only a synchronous bulk GET finishes before forward. Async loads
+            # must not enqueue a save while the receive is still outstanding.
+            save_end = target_token_len if publish_partial_tail else num_tokens_to_save
+            skip_save = (
+                skip_save
+                or not allow_sync_load_save
+                or save_end <= max(previous_saved_tokens, load_spec.pool_hit_tokens)
+            )
+            if not skip_save and not load_spec.vllm_cached_tokens:
+                # Keep event tokens for a partially hit page. A local HBM prefix
+                # may also need backfilling, so only trim a pure pool prefix.
+                hit_blocks = load_spec.clamp_save_start(0, cache_transfer_granularity)
+                previous_saved_tokens = max(previous_saved_tokens, hit_blocks * cache_transfer_granularity)
         if skip_save and load_spec is None:
             return None
 

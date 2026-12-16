@@ -221,7 +221,7 @@ def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, b
     """Replay a one-page prefix, then verify an external load and a boundary fork."""
     monkeypatch.setitem(backend_map, backend, backend_map["cpu"])
     config = create_vllm_config(
-        max_num_batched_tokens=256,
+        max_num_batched_tokens=512,
         speculative_method="mtp",
         num_speculative_tokens=1,
         kv_transfer_config=KVTransferConfig(
@@ -300,6 +300,14 @@ def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, b
         assert len(store.m_store.loads) == before
         assert run("external", prompt) == (0, block_size)
         assert len(store.m_store.loads) > before
+
+        # Clear HBM between requests. The first extension loads one page and
+        # computes the second in its only prefill step (max_tokens=1).
+        extended = list(range(2 * block_size + 2))
+        assert scheduler.reset_prefix_cache()
+        assert run("extend", extended) == (0, block_size)
+        assert scheduler.reset_prefix_cache()
+        assert run("replay", extended) == (0, 2 * block_size)
     finally:
         scheduler.shutdown()
         worker.shutdown()

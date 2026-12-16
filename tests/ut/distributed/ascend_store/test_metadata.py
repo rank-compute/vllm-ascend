@@ -732,11 +732,8 @@ class TestReqMeta(unittest.TestCase):
         self.assertFalse(meta.can_save)
 
     def test_from_request_tracker_can_load_suppresses_save(self):
-        # Port of vllm-project/vllm#43371: a ReqMeta must never carry both a
-        # save AND a load. When the request can load from the KV pool, force
-        # skip_save so the same req_id is not queued into both the send and
-        # recv threads (which double delayed-free and can crash the scheduler
-        # with `assert req_id in self.requests`).
+        # Without an explicit synchronous bulk load, keep the load-only
+        # lifecycle to avoid registering two completions (vLLM #43371).
         tracker = RequestTracker(
             req_id="r1",
             token_len=32,

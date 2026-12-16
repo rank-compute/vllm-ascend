@@ -1116,6 +1116,32 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertTrue(len(meta.requests) >= 1)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_sync_load_saves_only_committed_suffix(self, mock_client_cls):
+        for mode in ("sync", "async", "layerwise", "tp_mismatch", "consumer", "full_hit", "missing_hash"):
+            with self.subTest(mode=mode):
+                config = self._make_config(kv_role="kv_consumer" if mode == "consumer" else "kv_producer")
+                config.kv_events_config = MagicMock(enable_kv_cache_events=True)
+                scheduler, request, output = self._new_request_step(config)
+                scheduler.load_async = mode == "async"
+                scheduler.use_layerwise = mode == "layerwise"
+                scheduler.tp_mismatch = mode == "tp_mismatch"
+                if mode == "missing_hash":
+                    request.block_hashes.pop()
+                # The final token of a full hit is recomputed, but already stored.
+                hit = 32 if mode == "full_hit" else 16
+                loaded = min(hit, 31)
+                scheduler.load_specs["r1"] = LoadSpec(0, loaded, can_load=True, kvpool_store_skip_tokens=hit)
+                output.scheduled_new_reqs[0].num_computed_tokens = loaded
+                output.num_scheduled_tokens["r1"] = 32 - loaded
+                (meta,) = self._build_connector_meta(scheduler, output).requests
+                self.assertTrue(meta.load_spec.can_load)
+                self.assertEqual(meta.can_save, mode == "sync")
+                self.assertEqual(scheduler._request_trackers["r1"].num_saved_tokens, 32 if mode == "sync" else 0)
+                if meta.can_save:
+                    self.assertEqual((meta.save_start_token, meta.save_end_token), (16, 32))
+                    self.assertEqual(meta.token_ids, list(range(16, 32)))
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_build_connector_meta_same_step_preempt_and_resume(self, mock_client_cls):
         config = self._make_config()
         config.use_v2_model_runner = True

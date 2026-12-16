@@ -2303,6 +2303,34 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         keys, addrs, sizes = worker.m_store.get.call_args.args
         self.assertEqual((len(keys), addrs, sizes), (1, [[1000]], [[160]]))
 
+    def test_failed_sync_load_cancels_suffix_and_releases_save_pin(self):
+        worker = self._make_worker(extra_config={"backend": "mooncake", "load_async": False})
+        worker.m_store.get = MagicMock(return_value=[1])
+        worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
+        sender = KVCacheStoreSendingThread(worker.m_store, worker.token_database, 16, tp_rank=0)
+        worker.kv_send_thread = sender
+        req = ReqMeta(
+            req_id="r1",
+            token_len_chunk=32,
+            block_ids=[7, 8],
+            block_hashes=["h0", "h1"],
+            load_spec=LoadSpec(0, 16, can_load=True),
+            can_save=True,
+            event_id=17,
+        )
+        meta = AscendConnectorMetadata(set())
+        meta.add_request(req)
+        with patch.object(torch, "npu", create=True):
+            worker.start_load_kv(meta)
+            self.assertFalse(req.can_save)
+            self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
+            worker.wait_for_save(meta)
+        sender._handle_request(sender.request_queue.get_nowait())
+        sender._handle_request(sender.request_queue.get_nowait())  # Batch fence.
+        worker.m_store.put.assert_not_called()
+        self.assertEqual(sender.get_completed_events(), {17: 1})
+        self.assertEqual(sender.get_saved_offset("r1"), 0)
+
     def test_sync_load_failure_is_reported_by_worker(self):
         for ret in ([1], None):
             with self.subTest(ret=ret):

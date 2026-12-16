@@ -1825,30 +1825,20 @@ class KVPoolWorker(BaseKVPoolWorker):
                 time.perf_counter() - load_get_start,
                 len(key_list_c),
             )
-            if (self.backend_name == "memcache" or self.enable_partial_hash_hits) and (
-                ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
-            ):
-                self._record_failed_request(request)
-                continue
-            if ret is not None and any(r != 0 for r in ret):
+            incomplete = ret is None or len(ret) != len(key_list_c)
+            if incomplete or any(r != 0 for r in ret):
+                if (
+                    self.backend_name == "memcache"
+                    or self.enable_partial_hash_hits
+                    or (request.can_save and self.num_kv_cache_groups > 1)
+                ):
+                    self._record_failed_request(request)
+                    continue
+                # Cancel the suffix PUT without invalidating local prefix or
+                # newly allocated suffix blocks that were never part of GET.
+                request.can_save = False
                 missing_block_ids = record_failed_blocks(
-                    block_id_list_c,
-                    ret,
-                )
-                if len(request.block_ids_by_group) == 1:
-                    self._record_invalid_blocks_ids(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        request.req_id,
-                        missing_block_ids,
-                    )
-            elif ret is None:
-                missing_block_ids = record_failed_blocks(
-                    block_id_list_c,
-                    [1] * len(block_id_list_c),
+                    block_id_list_c, [1] * len(block_id_list_c) if incomplete else ret
                 )
                 if len(request.block_ids_by_group) == 1:
                     self._record_invalid_blocks_ids(missing_block_ids)
@@ -1875,7 +1865,9 @@ class KVPoolWorker(BaseKVPoolWorker):
             raise TypeError(
                 f"Non-layerwise KV save requires KVCacheStoreSendingThread, but got {type(send_thread).__name__}"
             )
-        requests = [request for request in connector_metadata.requests if request.can_save]
+        # A failed GET can cancel a scheduled PUT after SWA blocks were pinned.
+        # The sender skips the write but still acknowledges the pin in finally.
+        requests = [req for req in connector_metadata.requests if req.can_save or req.event_id is not None]
         if requests:
             current_event = torch.npu.Event()
             current_event.record()

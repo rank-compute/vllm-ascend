@@ -464,6 +464,7 @@ class BaseKVPoolScheduler(ABC):
             save_partial_block=self.layerwise_offload,
             hash_block_size=self.hash_block_size,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
+            allow_sync_load_save=not (self.load_async or self.use_layerwise or self.tp_mismatch),
         )
         if meta is not None and meta.token_ids is not None and self.num_hash_lookahead_tokens:
             start, end = meta.save_start_token, meta.save_end_token
