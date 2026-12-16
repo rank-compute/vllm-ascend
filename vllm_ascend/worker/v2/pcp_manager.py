@@ -192,12 +192,8 @@ class AscendPCPManager(PCPManager):
                 max_num_reqs=2 * max_num_reqs,
                 max_num_tokens=max_num_tokens,
                 device=device,
+                reserve_fia_row=False,
             )
-            # The upstream PCP manager copies exactly max_num_reqs + 1
-            # offsets into the whole query_start_loc tensor. AscendInputBuffers
-            # normally reserves one additional FIA padding slot, but PCP never
-            # uses that slot; expose the exact upstream-sized view here.
-            self._input_buffers.query_start_loc = self._input_buffers.query_start_loc[:-1]
             # Global draft input rows overwritten while the rank-local draft
             # prefill inputs are staged; restore_draft_prefill copies them back.
             # Each active stash slice is copied in full before it is read.

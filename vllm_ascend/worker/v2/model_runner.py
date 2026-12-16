@@ -308,12 +308,8 @@ class NPUModelRunner(GPUModelRunner):
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
             device=self.device,
+            reserve_fia_row=not self._is_diffusion_gemma,
         )
-        if self._is_diffusion_gemma:
-            # Diffusion uses upstream input preparation rather than the FIA
-            # synthetic-request padding path.
-            # TODO: Remove this slice once the FIA synthetic-request padding path is retired.
-            self.input_buffers.query_start_loc = self.input_buffers.query_start_loc[: self.max_num_reqs + 1]
 
         # Pinned D2H staging for corrected device state after spec rejection.
         # The authoritative host state is the shared NumPy/torch RequestState view.

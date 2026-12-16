@@ -615,7 +615,9 @@ def test_full_graph_non_uniform_queries_use_mixed_padding(
     runner.decode_query_len = decode_query_len
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
     num_reqs = len(query_lens)
-    query_start_loc = np.full(descriptor_num_reqs + 2, sum(query_lens), dtype=np.int32)
+    buffers = AscendInputBuffers(num_reqs, num_tokens_padded, torch.device("cpu"))
+    query_start_loc = buffers.query_start_loc.numpy()
+    query_start_loc.fill(sum(query_lens))
     query_start_loc[: num_reqs + 1] = np.cumsum([0, *query_lens])
 
     padded_query_start_loc, num_reqs_padded = runner._pad_query_start_loc_for_fia(
@@ -627,7 +629,12 @@ def test_full_graph_non_uniform_queries_use_mixed_padding(
         batch_desc_num_reqs=descriptor_num_reqs,
     )
 
+    assert buffers.max_num_reqs == num_reqs
     assert num_reqs_padded == num_reqs + 1
+    for lengths in (buffers.seq_lens, buffers.seq_lens_cpu, buffers.dcp_local_seq_lens):
+        assert lengths.shape == (num_reqs_padded,)
+        assert lengths[num_reqs] == 0
+    assert np.shares_memory(buffers.seq_lens_np, buffers.seq_lens_cpu.numpy())
     np.testing.assert_array_equal(padded_query_start_loc[: num_reqs_padded + 1], expected_query_start_loc)
     assert padded_query_start_loc[num_reqs_padded] == num_tokens_padded
 
@@ -3141,7 +3148,7 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
             int(before[runner.req_states.req_id_to_index[req_id]]) + output.num_scheduled_tokens[req_id]
             for req_id in req_ids
         ]
-        assert runner.input_buffers.seq_lens_cpu[2:].tolist() == [777, 777]
+        assert torch.all(runner.input_buffers.seq_lens_cpu[2:] == 777)
         # Simulate the upstream optimistic host count advancing to the next step.
         runner.req_states.num_computed_tokens_cpu[:2] += 6
         runner.req_states.num_computed_tokens.gpu[:2] += 6

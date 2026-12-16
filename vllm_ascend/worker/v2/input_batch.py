@@ -35,32 +35,16 @@ class AscendInputBuffers(InputBuffers):
         max_num_reqs: int,
         max_num_tokens: int,
         device: torch.device,
+        *,
+        reserve_fia_row: bool = True,
     ):
-        super().__init__(
-            max_num_reqs,
-            max_num_tokens,
-            device,
-        )
-        del self.query_start_loc
-
-        # NOTE: For FULL mode we change +1 to +2 to reserve extra space for padding.
-        # See _pad_query_start_loc_for_fia.
-        self.query_start_loc: torch.Tensor = torch.zeros(
-            max_num_reqs + 2,
-            dtype=torch.int32,
-            device=device,
-        )
-
-        # Create seq_lens_cpu and seq_lens_np.
-        # npu's attention backend still needs seq_lens on CPU side.
-        self.seq_lens_cpu: torch.Tensor = torch.zeros(
-            max_num_reqs,
-            dtype=torch.int32,
-            device="cpu",
-        )
-        # seq_len_np and seq_lens_cpu share the same memory.
-        # define seq_lens_np for easier calculation with numpy.
-        self.seq_lens_np: np.ndarray = self.seq_lens_cpu.numpy()
+        # A full mixed batch can append one synthetic FIA request. Let the
+        # upstream allocator size all lengths and their N+1 offsets together.
+        rows = max_num_reqs + int(reserve_fia_row)
+        super().__init__(rows, max_num_tokens, device)
+        self.max_num_reqs = max_num_reqs  # Only real requests count towards capacity.
+        self.seq_lens_cpu = torch.zeros(rows, dtype=torch.int32, device="cpu")
+        self.seq_lens_np = self.seq_lens_cpu.numpy()
 
         # Logical query token count, scoped to _dummy_run before graph padding.
         # None keeps the default layout for other dummy/capture paths.
