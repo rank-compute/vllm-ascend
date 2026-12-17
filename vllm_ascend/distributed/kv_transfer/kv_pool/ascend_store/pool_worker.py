@@ -7,6 +7,8 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from functools import cached_property
+from typing import NamedTuple
 
 import torch
 import vllm.envs as envs
@@ -109,6 +111,12 @@ def _get_hdk_version() -> Version | None:
     return None
 
 
+class _PairedGroupLayout(NamedTuple):
+    sharded: bool
+    family: str
+    heads_per_dcp: int
+
+
 class BaseKVPoolWorker(ABC):
     """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
 
@@ -140,8 +148,8 @@ class BaseKVPoolWorker(ABC):
         self._init_parallelism_info(model_config, parallel_config)
         self._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self._paired_cp = self._uses_paired_cp()
-        self._group_pp_ranks = self._collect_group_pp_ranks()
         self._init_key_head_config(model_config)
+        self._group_pp_ranks = self._collect_group_pp_ranks()
         self._init_metadata(model_config, vllm_config, extra_config)
         self._init_backend(parallel_config, extra_config)
         self._init_kv_events(vllm_config)
@@ -291,7 +299,7 @@ class BaseKVPoolWorker(ABC):
         if self.pcp_size <= 1 or self.pcp_size != self.dcp_size:
             return False
         if self.backend_name == "mooncake":
-            enabled = self.pp_size == 1 and self.use_mla and self.kv_role in ("kv_producer", "kv_both")
+            enabled = self.kv_role in ("kv_producer", "kv_both")
         else:
             enabled = (
                 self.backend_name == "memcache"
@@ -311,12 +319,17 @@ class BaseKVPoolWorker(ABC):
             # A projected group may have no layers on PP0. Use the actual
             # owner's family and state layout, not PP0's local inference.
             local = tuple(
-                (i in self.sharded_mamba_group_ids, get_group_cache_family(self.kv_cache_group_families, i))
+                _PairedGroupLayout(
+                    i in self.sharded_mamba_group_ids,
+                    get_group_cache_family(self.kv_cache_group_families, i),
+                    # State keys fold PCP into the head ID. DCP already enumerates that axis.
+                    self.tp_size if i in self.sharded_mamba_group_ids else self.get_group_tp_size(i),
+                )
                 if group.layer_names
                 else None
                 for i, group in enumerate(self.kv_cache_config.kv_cache_groups)
             )
-            layouts: list[tuple[tuple[bool, str] | None, ...]] = [()] * self.pp_size
+            layouts: list[tuple[_PairedGroupLayout | None, ...]] = [()] * self.pp_size
             if self.pp_size == 1:
                 layouts[0] = local
             else:
@@ -424,6 +437,7 @@ class BaseKVPoolWorker(ABC):
         layers = config.model_config.get_total_num_hidden_layers()
         partitions = tuple(get_pp_indices(layers, pp, self.pp_size) for pp in range(self.pp_size))
         layout = (partitions, self.pcp_size, self.dcp_size, config.parallel_config.cp_kv_cache_interleave_size)
+        # Keep existing TP1 keys and isolate layouts with different state shards.
         if self.tp_size > 1:
             layout += (self.tp_size,)
         return "-paired-cp-v2-" + hashlib.sha256(repr(layout).encode()).hexdigest()[:24]
@@ -1204,19 +1218,15 @@ class BaseKVPoolWorker(ABC):
             return self.tp_size
         return min(self.tp_size, self._get_group_num_kv_heads(kv_cache_group_id))
 
-    @property
+    @cached_property
     def group_required_reports(self) -> tuple[int, ...] | None:
         # Partial PP ownership need not divide the total number of stages.
         if not self._paired_cp:
             return None
-        assert self._group_pp_ranks is not None
-        if self.pp_size == 1:
-            # Sharded state already includes PCP in the head index.
-            return tuple(
-                self.get_group_tp_size(i) * (1 if i in self.sharded_mamba_group_ids else self.dcp_size)
-                for i in range(self.num_kv_cache_groups)
-            )
-        return tuple(len(stages) * self.dcp_size for stages in self._group_pp_ranks)
+        return tuple(
+            self.dcp_size * sum(layout.heads_per_dcp for layout in group if layout is not None)
+            for group in zip(*self._paired_layouts)
+        )
 
     @property
     def group_tp_replication_factors(self) -> tuple[int, ...]:
@@ -1261,16 +1271,14 @@ class BaseKVPoolWorker(ABC):
             layout = self._paired_layouts[pp][group_id]
             if layout is None:
                 raise ValueError("Missing physical PP owner")
-            sharded, family = layout
-            prefix = self.token_database._get_key_prefix(group_id, cache_family=family)
+            prefix = self.token_database._get_key_prefix(group_id, cache_family=layout.family)
             prefix = self._replace_key_field(prefix, "pp_rank", pp)
-            heads = self.tp_size if sharded or self.pp_size > 1 else self.get_group_tp_size(group_id)
             for rank in range(self.dcp_size):
                 key = self._replace_key_field(prefix, "dcp", rank)
                 # MLA shares a KV head across TP. Sharded state owns one head
                 # per (TP, PCP) pair, with PCP equal to this DCP rank.
-                for tp in range(heads):
-                    head = tp * self.pcp_size + rank if sharded else tp
+                for tp in range(layout.heads_per_dcp):
+                    head = tp * self.pcp_size + rank if layout.sharded else tp
                     prefixes.append(self._replace_key_field(key, "head_or_tp_rank", head))
         if not prefixes or len(set(prefixes)) != len(prefixes):
             raise ValueError("Incomplete or duplicate paired CP rank mapping")
