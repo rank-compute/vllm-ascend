@@ -1,0 +1,4 @@
+pr: 8
+entries:
+  - category: bugfix
+    text: Fixed missed Mooncake prefix cache hits for bulk prefill and mixed workers across tensor and pipeline parallel sizes when PCP and DCP have the same size greater than one. Newly supported layouts need to warm up their caches again.
