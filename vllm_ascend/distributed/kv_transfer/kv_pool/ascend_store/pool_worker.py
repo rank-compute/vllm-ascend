@@ -289,7 +289,7 @@ class BaseKVPoolWorker(ABC):
         # No change for layerwise, standalone PCP, Decode or other layouts.
         enabled = (
             self.kv_cache_config is not None
-            and self.backend_name == "memcache"
+            and self.backend_name in ("memcache", "mooncake")
             and self.kv_role == "kv_producer"
             and not self.use_layerwise
             and not self.use_kvpp
