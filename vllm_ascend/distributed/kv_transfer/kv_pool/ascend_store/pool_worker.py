@@ -285,25 +285,27 @@ class BaseKVPoolWorker(ABC):
         )
 
     def _uses_paired_cp(self) -> bool:
-        # In TP1 with PCP=DCP the same workers form BOTH process groups.
-        # No change for layerwise, standalone PCP, Decode or other layouts.
-        enabled = (
-            self.kv_cache_config is not None
-            and self.backend_name == "memcache"
-            and self.kv_role == "kv_producer"
-            and not self.use_layerwise
-            and not self.use_kvpp
-            and self.tp_size == 1
-            and self.pp_size > 1
-            and self.pcp_size == self.dcp_size > 1
-        )
+        # Equal PCP and DCP groups share ranks at each TP coordinate.
+        if self.kv_cache_config is None or self.use_layerwise or self.use_kvpp:
+            return False
+        if self.pcp_size <= 1 or self.pcp_size != self.dcp_size:
+            return False
+        if self.backend_name == "mooncake":
+            enabled = self.pp_size == 1 and self.use_mla and self.kv_role in ("kv_producer", "kv_both")
+        else:
+            enabled = (
+                self.backend_name == "memcache"
+                and self.kv_role == "kv_producer"
+                and self.tp_size == 1
+                and self.pp_size > 1
+            )
         if enabled and self.pcp_rank != self.dcp_rank:
             raise ValueError("Bulk paired CP requires matching PCP/DCP rank order")
         return enabled
 
     def _collect_group_pp_ranks(self) -> tuple[tuple[int, ...], ...] | None:
         """Collect the PP ranks that own each projected global cache group."""
-        if self.kv_cache_config is None or self.pp_size <= 1 or self.use_layerwise:
+        if self.kv_cache_config is None or self.use_layerwise or (self.pp_size == 1 and not self._paired_cp):
             return None
         if self._paired_cp:
             # A projected group may have no layers on PP0. Use the actual
@@ -315,7 +317,10 @@ class BaseKVPoolWorker(ABC):
                 for i, group in enumerate(self.kv_cache_config.kv_cache_groups)
             )
             layouts: list[tuple[tuple[bool, str] | None, ...]] = [()] * self.pp_size
-            torch.distributed.all_gather_object(layouts, local, group=get_pp_group().cpu_group)
+            if self.pp_size == 1:
+                layouts[0] = local
+            else:
+                torch.distributed.all_gather_object(layouts, local, group=get_pp_group().cpu_group)
             self._paired_layouts = tuple(layouts)
             ranks = tuple(tuple(pp for pp, row in enumerate(layouts) if row[i] is not None) for i in range(len(local)))
             if not all(ranks):
@@ -419,6 +424,8 @@ class BaseKVPoolWorker(ABC):
         layers = config.model_config.get_total_num_hidden_layers()
         partitions = tuple(get_pp_indices(layers, pp, self.pp_size) for pp in range(self.pp_size))
         layout = (partitions, self.pcp_size, self.dcp_size, config.parallel_config.cp_kv_cache_interleave_size)
+        if self.tp_size > 1:
+            layout += (self.tp_size,)
         return "-paired-cp-v2-" + hashlib.sha256(repr(layout).encode()).hexdigest()[:24]
 
     def _init_metadata(self, model_config, vllm_config, extra_config) -> None:
@@ -1203,6 +1210,12 @@ class BaseKVPoolWorker(ABC):
         if not self._paired_cp:
             return None
         assert self._group_pp_ranks is not None
+        if self.pp_size == 1:
+            # Sharded state already includes PCP in the head index.
+            return tuple(
+                self.get_group_tp_size(i) * (1 if i in self.sharded_mamba_group_ids else self.dcp_size)
+                for i in range(self.num_kv_cache_groups)
+            )
         return tuple(len(stages) * self.dcp_size for stages in self._group_pp_ranks)
 
     @property
@@ -1251,9 +1264,14 @@ class BaseKVPoolWorker(ABC):
             sharded, family = layout
             prefix = self.token_database._get_key_prefix(group_id, cache_family=family)
             prefix = self._replace_key_field(prefix, "pp_rank", pp)
+            heads = self.tp_size if sharded or self.pp_size > 1 else self.get_group_tp_size(group_id)
             for rank in range(self.dcp_size):
                 key = self._replace_key_field(prefix, "dcp", rank)
-                prefixes.append(self._replace_key_field(key, "head_or_tp_rank", rank if sharded else 0))
+                # MLA shares a KV head across TP. Sharded state owns one head
+                # per (TP, PCP) pair, with PCP equal to this DCP rank.
+                for tp in range(heads):
+                    head = tp * self.pcp_size + rank if sharded else tp
+                    prefixes.append(self._replace_key_field(key, "head_or_tp_rank", head))
         if not prefixes or len(set(prefixes)) != len(prefixes):
             raise ValueError("Incomplete or duplicate paired CP rank mapping")
         return prefixes
@@ -1674,6 +1692,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.kv_role,
                 group_uses_align_state=self.group_uses_align_state,
                 enable_kv_event=self.enable_kv_events,
+                paired_cp=self._paired_cp,
                 num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                 worker=self if self.tp_mismatch else None,
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,

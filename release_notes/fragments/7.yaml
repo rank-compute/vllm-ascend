@@ -1,0 +1,4 @@
+pr: 7
+entries:
+  - category: bugfix
+    text: Fixed missed Mooncake prefix cache hits for MLA models using bulk KV transfers with PP size 1 and matching PCP and DCP sizes greater than 1. Warm up the cache again after upgrading.
