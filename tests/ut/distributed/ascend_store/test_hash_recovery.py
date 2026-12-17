@@ -581,6 +581,9 @@ def _paired_layout(pp_size=4, cp_size=16):
     worker.kv_role = "kv_producer"
     worker.use_layerwise = worker.use_kvpp = False
     worker.tp_size, worker.pp_size = 1, pp_size
+    worker.use_mla = True
+    worker.tp_mismatch = False
+    worker.group_uses_align_state = [False, False]
     worker.pcp_size = worker.dcp_size = cp_size
     worker.pcp_rank = worker.dcp_rank = 0
     worker.kv_cache_config = SimpleNamespace(
@@ -591,16 +594,19 @@ def _paired_layout(pp_size=4, cp_size=16):
     return worker
 
 
-def _paired_worker(pp_size=4, cp_size=16):
+def _paired_worker(pp_size=4, cp_size=16, tp_size=1):
     worker = _paired_layout(pp_size, cp_size)
+    worker.backend_name = "mooncake"
+    worker.tp_size = tp_size
     worker._paired_cp = worker._uses_paired_cp()
     worker.token_database = metadata.ChunkedTokenDatabase(
         [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
     )
 
     def gather(rows, local, *, group):
-        assert local == ((False, "default"), None)
-        rows[:] = [local if pp % 2 == 0 else (local[0], (True, "mamba")) for pp in range(pp_size)]
+        assert local == ((False, "default", 1), None)
+        state = local[0]._replace(sharded=True, family="mamba", heads_per_dcp=tp_size)
+        rows[:] = [local if pp % 2 == 0 else (local[0], state) for pp in range(pp_size)]
 
     with (
         patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pp_group"),
@@ -610,20 +616,21 @@ def _paired_worker(pp_size=4, cp_size=16):
     return worker
 
 
-@pytest.mark.parametrize("pp_size,cp_size", [(4, 16), (4, 8), (2, 2), (3, 4)])
-def test_paired_cp_expands_only_physical_owner_keys(pp_size, cp_size):
-    worker = _paired_worker(pp_size, cp_size)
+@pytest.mark.parametrize("pp_size,cp_size,tp_size", [(4, 16, 1), (4, 8, 2), (2, 2, 1), (3, 4, 4)])
+def test_paired_cp_expands_only_physical_owner_keys(pp_size, cp_size, tp_size):
+    worker = _paired_worker(pp_size, cp_size, tp_size)
     assert worker._paired_cp
     assert worker._group_tp_replication_factor(0) == 1
-    assert worker.group_required_reports == (pp_size * cp_size, (pp_size // 2) * cp_size)
+    assert worker.group_required_reports == (pp_size * cp_size, (pp_size // 2) * cp_size * tp_size)
     for group, stages, family in [(0, range(pp_size), "default"), (1, range(1, pp_size, 2), "mamba")]:
         key = worker.token_database._get_key_prefix(group) + "abc"
         keys = worker._expand_lookup_keys_by_rank([key], group)
         assert keys == [
-            f"model@dcp:{rank}@head_or_tp_rank:{rank if group else 0}@pp_rank:{pp}"
+            f"model@dcp:{rank}@head_or_tp_rank:{tp * cp_size + rank if group else 0}@pp_rank:{pp}"
             f"@group:{group}@cache_role:kv@cache_family:{family}@abc"
             for pp in stages
             for rank in range(cp_size)
+            for tp in range(tp_size if group else 1)
         ]
 
 
@@ -633,9 +640,9 @@ def test_paired_bulk_keys_isolate_resolved_partition_and_cp_layout(monkeypatch):
         parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16),
     )
 
-    def keys(partition, cp=16):
+    def keys(partition, cp=16, tp=1):
         monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
-        worker = _paired_worker(4, cp)
+        worker = _paired_worker(4, cp, tp)
         name = "model" + worker._paired_cp_namespace(config)
         worker.token_database = metadata.ChunkedTokenDatabase(
             [metadata.KeyMetadata(name, 0, 0, 0, 0)], [16], None, hash_block_size=4
@@ -646,6 +653,7 @@ def test_paired_bulk_keys_isolate_resolved_partition_and_cp_layout(monkeypatch):
     assert len(stored) == 64
     assert stored == keys("4,4,4,4")
     assert stored.isdisjoint(keys("3,4,5,4"))
+    assert stored.isdisjoint(keys("4,4,4,4", tp=2))
     assert stored.isdisjoint(keys("4,4,4,4", cp=8))
     config.parallel_config.cp_kv_cache_interleave_size = 8
     assert stored.isdisjoint(keys("4,4,4,4"))
